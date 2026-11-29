@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+######################################################################
+#
+# Copyright 2006-2026 by Wilson Snyder <wsnyder@wsnyder.org>.  This
+# program is free software; you can redistribute it and/or modify it under
+# the terms of either the GNU Lesser General Public License or the Perl
+# Artistic License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+######################################################################
+"""Make reStructuredText from .el file."""
+
+import argparse
+import io
+import re
+import sys
+
+TEXT_TYPES = {
+    'defun': 'function',
+    'defconst': 'constant',
+    'defgroup': 'customizable group',
+    'defcustom': 'customizable variable',
+    'defvar': 'variable',
+    'defface': 'face',
+    'defsubst': 'function',
+    'defmacro': 'function',
+    'define-skeleton': 'skeleton',
+    'define-derived-mode': 'function',
+}
+
+DEF_RE = re.compile(r'^\((' + '|'.join(re.escape(t)
+                                       for t in TEXT_TYPES) + r')\s+(\S+)')
+
+KNOWN_PREFIXES = (
+    ';',
+    '(add-hook',
+    '(define-',
+    '(easy-menu-',
+    '(eval-and-compile',
+    '(eval-when-compile',
+    '(eval-after-load',
+    '(if',
+    '(let',
+    '(when',
+    '(provide',
+    '(require',
+    '(setq',
+    '(put',
+    '(autoload',
+    '(make-variable',
+    '(make-obsolete-variable',
+    '(verilog',
+    '(defalias',
+)
+
+KEY_RES = (
+    re.compile(
+        r'\(define-key\s+verilog-mode-map\s+"(\S+)"\s+\'([a-zA-Z0-9_-]+)\)'),
+    re.compile(
+        r'\(define-key\s+verilog-mode-map\s+\[([^]]+)\]\s+\'([a-zA-Z0-9_-]+)\)'
+    ),
+)
+
+ESCAPES = {'t': '\t', 'n': '\n'}
+
+USAGE_ID = '$Id: eldoc2rst 738 2006-08-22 14:36:34Z wsnyder $ '
+
+
+def warn(msg):
+    sys.stderr.write(msg)
+    sys.stderr.flush()
+
+
+def fixup_keynames(key):
+    if key == '(control 59)':
+        key = 'C-;'
+    if key == 'r':
+        key = 'RET'
+    if key == 't':
+        key = 'TAB'
+    key = re.sub(r'\bmeta\b', 'M-', key)
+    key = re.sub(r'\bcontrol\b', 'C-', key)
+    key = re.sub(r'[() ]', '', key)
+    return key
+
+
+INLINE_RE = re.compile(r"(\\\[(\S+)\])|(`(verilog-[a-zA-Z0-9-]+)')")
+MAP_RE = re.compile(r'\\<verilog-mode-map>')
+LINE_START_RE = re.compile(
+    r'^(?=[-+*:.|>=~#^"\'`(\[]|\d+[.)]|[a-zA-Z][.)]\s|__)')
+
+
+def rst_escape(text):
+    """Escape characters in plain text that reStructuredText would interpret."""
+    text = re.sub(r'([\\*`|])', r'\\\1', text)
+    text = re.sub(r'(?<=\w)_(?=\W|$)', r'\\_', text)
+    return re.sub(r'::$', r'\\::', text)
+
+
+def fixup_doc(doc):
+    """Split documentation into [kind, lines] blocks.
+
+    kind is 'p' (paragraph), 'dd' (indented text) or 'pre' (code)."""
+    blocks = []
+    split = True  # Next line must start a new block
+    lines = doc.split('\n')
+    while lines and lines[-1] == '':  # Perl split drops trailing empties
+        lines.pop()
+    for line in lines:
+        line = line.replace('\\=`', '`').replace('\f', '').expandtabs(8)
+        if not line.strip():
+            if blocks and blocks[-1][0] == 'pre':
+                blocks[-1][1].append('')  # Blank lines stay inside code
+            else:
+                split = True
+            continue
+        if line.startswith('    '):
+            kind = 'pre'
+        elif line.startswith('  '):
+            kind = 'dd'
+        else:
+            kind = 'p'
+        if split or blocks[-1][0] != kind:
+            blocks.append([kind, []])
+            split = False
+        blocks[-1][1].append(line)
+    return blocks
+
+
+class EldocToRst:  # pylint: disable=too-many-instance-attributes
+    """Extract documentation from an elisp file and render it as rst."""
+
+    def __init__(self, opt_links=True, debug=False):
+        self.opt_links = opt_links
+        self.debug = debug
+        self.functions = {}
+        self.by_name = {}
+        self.keymap_funcs = {}
+        self.func_xref = {}
+        self.outputs = {}
+        self.revision = None
+        self.pending_keymap = False
+
+    def dbg(self, msg):
+        if self.debug:
+            sys.stdout.write(msg)
+
+    def xref(self, name):
+        return self.func_xref.setdefault(name, {})
+
+    #------------------------------------------------------------------
+
+    def read_file(self, filename):
+        try:
+            with open(filename, encoding='latin-1', newline='\n') as fh:
+                lines = fh.readlines()
+        except OSError as exc:
+            sys.exit(f"%Error: {exc.strerror} {filename}")
+        funcref = {'def': ''}
+        quote = False
+        for lineno, line in enumerate(lines, 1):
+            self.dbg(("q:" if quote else " :") + line)
+            if quote:
+                funcref['def'] += line
+            else:
+                match = re.search(r'\$Revision:\s*(\d+)\s*\$', line)
+                if match:
+                    self.revision = match.group(1)
+                else:
+                    match = re.search(r'verilog-mode-version.*"(.*)"', line)
+                    if match:
+                        self.revision = match.group(1)
+                match = DEF_RE.match(line)
+                if match:
+                    typ = match.group(1)
+                    name = match.group(2)
+                    key = typ + '_' + name
+                    if key in self.functions:
+                        sys.exit(
+                            f"%Error: {filename}:{lineno}: Duplicate of {key}")
+                    funcref = {
+                        'name': name,
+                        'type': typ,
+                        'def': line,
+                        'doc': '',
+                        'text_type': TEXT_TYPES[typ],
+                    }
+                    self.functions[key] = funcref
+                    quote = False
+                    if typ not in ('defgroup', 'defface'):
+                        if name in self.by_name:
+                            warn(
+                                f"%Warning: {filename}:{lineno}: Duplicate name {name}\n"
+                            )
+                        self.by_name[name] = funcref
+                elif re.match(r'\s|\)', line):
+                    funcref['def'] += line
+                elif line.startswith(KNOWN_PREFIXES) or line in ('', '\n'):
+                    pass
+                else:
+                    warn(f"%Error: {filename}:{lineno}: Unknown line: {line}")
+                # Other snarfs
+                for key_re in KEY_RES:
+                    match = key_re.search(line)
+                    if match:
+                        key = fixup_keynames(match.group(1).replace('\\', ''))
+                        self.keymap_funcs[match.group(2)] = key
+                        self.dbg(f"DK {key} {match.group(2)}\n")
+                        break
+            for match in re.finditer(r'\\.|"', line):
+                if match.group(0) == '"':
+                    quote = not quote
+
+    def cleanups(self):
+        # Post clean-ups
+        for funcref in self.functions.values():
+            self.dbg(f"DOCIN {funcref['def']}\n")
+            doc = ''
+            # Extract from the code
+            quote = False
+            indoc = False
+            paren = 0
+            word = 0
+            for match in re.finditer(r'(.*?)(\\.|"|\(|\)|[ \t\n]+)',
+                                     funcref['def'], re.DOTALL):
+                pre = match.group(1)
+                token = match.group(2)
+                self.dbg(f"FF q{int(quote)} i{int(indoc)} p{paren} w{word} "
+                         f"'{token}' in '{pre}{token}'\n")
+                if indoc:
+                    doc += pre + token
+                if token == '"':
+                    quote = not quote
+
+                if token == '"' and indoc:
+                    break  # Done
+                if token == '"' and paren == 1 and word >= 3:
+                    indoc = True  # Start collecting
+
+                if not quote and token == '(':
+                    paren += 1
+                elif not quote and token == ')':
+                    paren -= 1
+
+                if not quote and paren == 1 and re.search(r'\s+', token):
+                    word += 1
+                elif not quote and paren == 2 and token == '(':
+                    word += 1  # ()'s are a word
+            doc = doc.rstrip('" \t\n')
+            # Replace escaped characters
+            doc = re.sub(r'\\(.)',
+                         lambda m: ESCAPES.get(m.group(1), m.group(1)),
+                         doc,
+                         flags=re.DOTALL)
+            funcref['doc'] = doc
+            self.dbg(f"DOC2 {doc}\n")
+
+    #------------------------------------------------------------------
+
+    def mark_top(self, name):
+        self.xref(name)['linked'] = True
+
+    def mark_ignore(self, name):
+        self.xref(name)['ignore'] = True
+
+    def find_custom(self):
+        for funcref in self.functions.values():
+            if funcref['type'] == 'defcustom':
+                self.mark_top(funcref['name'])
+
+    def find_ignore(self):
+        for funcref in self.functions.values():
+            if funcref['type'] in ('defconst', 'define-skeleton', 'defgroup'):
+                self.mark_ignore(funcref['name'])
+
+    def render_line(self, line):
+        """Return line as rst, expanding \\[func] and `func' references."""
+        line = re.sub(r'\\<verilog-mode-map>(\\\[)', r'\1', line)  # Ignore map
+        if MAP_RE.search(line):
+            line = MAP_RE.sub('', line)
+            self.pending_keymap = True
+        pieces = []  # (is_markup, text)
+        pos = 0
+        for match in INLINE_RE.finditer(line):
+            pieces.append((False, line[pos:match.start()]))
+            if match.group(1):
+                pieces.append((True, self.link_for_key(match.group(2))))
+            else:
+                pieces.append((True, self.link_for_func(match.group(4))))
+            pos = match.end()
+        pieces.append((False, line[pos:]))
+        out = ''
+        for is_markup, text in pieces:
+            if not is_markup:
+                text = rst_escape(text)
+            elif out and re.search(r'\w$', out):
+                text = '\\ ' + text  # Inline markup must follow non-word
+            out += text
+        return out
+
+    def print_one(self, name):
+        funcref = self.by_name[name]
+        self.dbg(f"  Printing {name}\n")
+        self.xref(name)['printed'] = True
+
+        doc = funcref['doc']
+        if re.match(r'\s*$', doc):
+            warn(f"%Warning: Function not documented: {funcref['name']}\n")
+        doc = re.sub(r'^\*', '', doc)
+
+        # \[FUNCNAME]   Also show key sequence
+        # \<KEYMAP>
+        # `SYMBOL'
+        body = []
+        for kind, lines in fixup_doc(doc):
+            self.pending_keymap = False
+            if kind == 'pre':
+                while lines and not lines[-1]:
+                    lines.pop()
+                indent = min(len(ln) - len(ln.lstrip()) for ln in lines if ln)
+                text = ['.. parsed-literal::', '']
+                text += [('   ' + self.render_line(ln[indent:])) if ln else ''
+                         for ln in lines]
+            else:
+                text = [self.render_line(ln.strip()) for ln in lines]
+                if not INLINE_RE.match(lines[0].strip()):
+                    text[0] = LINE_START_RE.sub(r'\\', text[0], count=1)
+                if kind == 'dd':
+                    text = ['    ' + ln for ln in text]
+            if self.pending_keymap:
+                text += [''] + self.keymap()
+            body.append('\n'.join(text) + '\n')
+
+        title = f"{funcref['name']} ({funcref['text_type']})"
+        out = ''
+        if self.opt_links:
+            out += f".. _{funcref['name']}:\n\n"
+        out += f"{title}\n{'-' * len(title)}\n\n"
+        out += '\n'.join(body)
+        self.outputs[name] = out + '\n'
+
+    def keymap(self):
+        out = []
+        for func in sorted(self.keymap_funcs, key=self.keymap_funcs.get):
+            key = self.keymap_funcs[func]
+            if self.opt_links:
+                out.append(f"- Key {self.link_for_key(func)}: "
+                           f"{self.link_for_func(func)}")
+            else:
+                out.append(f"- Keymap {key} -> ``{func}``")
+        return out
+
+    def is_linkable(self, func):
+        return (self.opt_links and func.startswith('verilog')
+                and not self.xref(func).get('ignore'))
+
+    def link_for_key(self, func):
+        key = self.keymap_funcs.get(func) or "M-x " + func
+        if self.is_linkable(func):
+            self.xref(func)['linked'] = True
+            return f"`{rst_escape(key)} <{func}_>`__"
+        return f":kbd:`{key}`"
+
+    def link_for_func(self, func):
+        if self.is_linkable(func):
+            self.xref(func)['linked'] = True
+            return f"`{func} <{func}_>`__"
+        return f"``{func}``"
+
+    #------------------------------------------------------------------
+
+    def printem(self, fh):
+        order = ['verilog-mode', 'verilog-auto'] + sorted(self.outputs)
+        did = set()
+        for outk in order:
+            if outk in did:
+                continue
+            did.add(outk)
+            fh.write(self.outputs.get(outk, ''))
+
+    def lint(self):
+        for func in sorted(self.func_xref):
+            fref = self.func_xref[func]
+            if fref.get('linked') and not fref.get('printed'):
+                warn(f"%Warning: Function linked to but not printed: {func}\n")
+            if fref.get('printed') and not fref.get('linked'):
+                warn(f"%Warning: Function printed but not linked to: {func}\n")
+
+    def write_rst(self, fh):
+        title = 'Verilog-Mode Help'
+        fh.write(f"{'=' * len(title)}\n{title}\n{'=' * len(title)}\n\n")
+
+        fh.write(".. role:: kbd\n\n")
+
+        fh.write(
+            "This page contains documentation extracted from verilog-mode.\n"
+            "Functions are described here beginning with verilog-mode and "
+            "verilog-auto, then alphabetically.\n"  #
+            "\n"  #
+            "See also the other `Verilog-mode Documentation "
+            "</projects/verilog-mode/wiki/Documentation>`__\n"  #
+            "\n"  #
+            "You may copy this document, but it will soon get out of date; "
+            "you are thus\n"
+            "better linking to ``verilog-mode-help.rst``, or getting "
+            "these pages from the Emacs help system.\n"  #
+            "\n"  #
+            "Copyright 2026, the Free Software Foundation.  "
+                 "By Michael McNamara (mac@verilog.com)\n"
+                 "and Wilson Snyder (wsnyder@wsnyder.org).\n"
+            "\n")
+
+        todo = ["verilog-mode", "verilog-auto"]
+
+        self.mark_top("verilog-mode")
+        self.find_custom()
+        self.find_ignore()
+        for name in ("verilog-type-keywords", "verilog-cpp-keywords",
+                     "verilog-defun-keywords", "verilog-block-keywords",
+                     "verilog-tf-keywords", "verilog-case-keywords",
+                     "verilog-separator-keywords"):
+            self.mark_ignore(name)
+
+        self.dbg("Starting todo\n")
+        added = set()
+        while todo:
+            func = todo.pop(0)
+            self.print_one(func)
+
+            added.add(func)
+            for subfunc in sorted(self.func_xref):
+                fref = self.func_xref[subfunc]
+                if (fref.get('linked') and not fref.get('printed')
+                        and not fref.get('ignore') and subfunc in self.by_name
+                        and subfunc not in added):
+                    added.add(subfunc)
+                    self.dbg(f"  Add {subfunc}\n")
+                    todo.append(subfunc)
+
+        self.dbg("Printing\n")
+        self.printem(fh)
+
+        self.dbg("Lint\n")
+        self.lint()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog='eldoc2rst',
+        add_help=False,
+        description=__doc__,
+        epilog=
+        "Copyright 2006-2006 by Wilson Snyder.  This package is free software; "
+        "you can redistribute it and/or modify it under the terms of either the GNU "
+        "Lesser General Public License or the Perl Artistic License.")
+    parser.add_argument(
+        '--help',
+        action='store_true',
+        help='Displays this message and program version and exits.')
+    parser.add_argument('--debug',
+                        action='store_true',
+                        help='Enable debug prints.')
+    parser.add_argument('--links',
+                        '--html',
+                        dest='links',
+                        action='store_true',
+                        default=True,
+                        help='Generate rst links (default).')
+    parser.add_argument('--no-links',
+                        '--no-html',
+                        '--nohtml',
+                        dest='links',
+                        action='store_false',
+                        help='Do not generate rst links.')
+    parser.add_argument('-in',
+                        '--in',
+                        dest='opt_in',
+                        metavar='FILE',
+                        help='Input .el filename.')
+    parser.add_argument('-o',
+                        dest='opt_output',
+                        metavar='FILE',
+                        help='Output filename.')
+    parser.add_argument('params', nargs='*', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    if args.help:
+        print(USAGE_ID)
+        parser.print_help()
+        sys.exit(2)
+    for param in args.params:
+        sys.exit(f"%Error: Unknown parameter: {param}")
+
+    if not args.opt_in:
+        sys.exit("%Error: No -in input filename,")
+    if not args.opt_output:
+        sys.exit("%Error: No -o output filename,")
+    conv = EldocToRst(opt_links=args.links, debug=args.debug)
+    conv.read_file(args.opt_in)
+    conv.cleanups()
+    conv.dbg("Read complete.\n")
+    out = io.StringIO()
+    conv.write_rst(out)
+    try:
+        # latin-1 passes any bytes through unchanged
+        with open(args.opt_output, 'w', encoding='latin-1',
+                  newline='\n') as fh:
+            fh.write(out.getvalue())
+    except OSError as exc:
+        sys.exit(f"%Errror: {exc.strerror} writing {args.opt_output}")
+
+
+if __name__ == '__main__':
+    main()
+
+######################################################################
+### Local Variables:
+### compile-command: "./eldoc2rst --in ../e/verilog-mode.el -o ../gen/verilog-mode-help.rst"
+### End:

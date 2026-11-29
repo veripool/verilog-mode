@@ -15,5 +15,6 @@ verilog-mode.elc
 verilog.info
 x
 *.elc
+*.html
 *.old
 *.new

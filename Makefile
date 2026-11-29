@@ -24,7 +24,7 @@ MAKECHANGELOG = perl makechangelog
 export XEMACS
 export EMACS
 
-default : e/verilog-mode.elc x/verilog-mode.elc
+default : e/verilog-mode.elc x/verilog-mode.elc docs
 emacs : e/verilog-mode.elc
 
 release : .timestamps
@@ -109,6 +109,10 @@ endif
 
 ChangeLog : verilog-mode.el makechangelog
 	$(MAKECHANGELOG) --git verilog-mode.el > $@
+
+docs: gen/verilog-mode-help.rst
+gen/verilog-mode-help.rst : verilog-mode.el
+	ci/eldoc2rst --in $< -o $@
 
 x/verilog-mode.el : verilog-mode.el ./config_rev.pl
 	rm -rf x
